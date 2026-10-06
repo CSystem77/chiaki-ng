@@ -290,6 +290,7 @@ let retryingConnect = false;
 let sessionGate = null;
 let sessionStopping = false;
 let confirmDone = null;
+let registSearchFailed = false;
 
 const canvas = $("video");
 const ctx2d = canvas.getContext("2d");
@@ -1149,8 +1150,10 @@ function shareKeywordHitIn(hay) {
 	return "";
 }
 
+const SHARE_OCR_ENABLED = false;
+
 function shareKeywordPauseAllowed() {
-	return cloud.shareKeywordPause === true;
+	return SHARE_OCR_ENABLED && cloud.shareKeywordPause === true;
 }
 
 function syncShareKeywordUi() {
@@ -1476,6 +1479,7 @@ function drawSharePausedCanvas() {
 }
 
 function loadShareOcrScript() {
+	if (!SHARE_OCR_ENABLED) return Promise.reject(new Error("ocr_disabled"));
 	if (window.Tesseract) return Promise.resolve();
 	if (share.ocrScriptP) return share.ocrScriptP;
 	share.ocrScriptP = new Promise((resolve, reject) => {
@@ -2403,7 +2407,7 @@ function shareConnectHost() {
 	ws.onmessage = async (ev) => {
 		let msg;
 		try { msg = JSON.parse(ev.data); } catch { return; }
-		if (msg.type === "hello") {
+		if (msg.type === "hello" && !msg.from) {
 			share.viewers = msg.viewers || 0;
 			if (msg.rights) applyShareData({ ...msg.rights, token: share.token, active: true });
 			updateShareBanners();
@@ -4679,9 +4683,13 @@ function syncWakeButton(card, v) {
 		const host = v.h;
 		wake.onclick = async (ev) => {
 			ev.stopPropagation();
-			await ensureWasmRuntime();
+			const wasmOk = await ensureWasmRuntime();
+			if (!wasmOk || typeof api.wakeup !== "function") {
+				log(t("log.wasmFailed"), 0);
+				return;
+			}
 			ensureDiscovery();
-			if (api.wakeup) api.wakeup(host.addr, host.registKey, host.ps5 ? 1 : 0);
+			api.wakeup(host.addr, host.registKey, host.ps5 ? 1 : 0);
 			log(t("log.waking"));
 		};
 		actions.appendChild(wake);
@@ -4972,7 +4980,8 @@ function renameHost(addr, name) {
 		return;
 	}
 	const saved = savedHosts();
-	const existing = saved.find((h) => h.host === addr);
+	const ip = normAddr(addr);
+	const existing = saved.find((h) => h.host === addr || (ip && normAddr(h.host) === ip));
 	if (existing) {
 		if (existing.name === trimmed) {
 			renderHosts();
@@ -5009,13 +5018,9 @@ function beginHostRename(card, host) {
 	const finish = (save) => {
 		if (input.dataset.done) return;
 		input.dataset.done = "1";
-		// Le champ doit quitter le DOM avant tout rendu : renderHosts() s'abstient tant
-		// qu'un .host-name-input est present. Le nom etait bien enregistre, mais la
-		// carte restait bloquee en edition et toute la liste cessait de se mettre a jour.
-		const value = input.value.trim();
-		if (save && value) nameEl.textContent = value;
-		if (input.isConnected) input.replaceWith(nameEl);
-		lastHostListSig = "";
+		const value = input.value;
+		input.onblur = null;
+		input.replaceWith(nameEl);
 		if (save) renameHost(host.addr, value);
 		else renderHosts();
 	};
@@ -5023,9 +5028,7 @@ function beginHostRename(card, host) {
 		ev.stopPropagation();
 		if (ev.key === "Enter") {
 			ev.preventDefault();
-			// Valider directement : passer par blur() ne fait rien si le champ a deja
-			// perdu le focus, et Entree semblait alors sans effet.
-			finish(true);
+			input.blur();
 		} else if (ev.key === "Escape") {
 			ev.preventDefault();
 			finish(false);
@@ -5096,10 +5099,6 @@ async function showView(name, opts) {
 	$("welcome-bar").classList.toggle("hidden", name !== "welcome");
 	$("settings-view").classList.toggle("hidden", name !== "settings");
 	$("stream-view").classList.toggle("hidden", name !== "stream");
-	try {
-		if (name === "stream") window.LunarDetect?.onStreamStart();
-		else window.LunarDetect?.onStreamStop();
-	} catch {}
 	syncDocumentTitle();
 	if (name === "stream") {
 		if (opts?.fullscreen !== false) enterStreamFullscreen();
@@ -5791,36 +5790,24 @@ function lookupPsnUsername(username) {
 	return "";
 }
 
-// L'enregistrement n'ecrivait que dans le journal (onglet Config) : toutes les erreurs
-// etaient invisibles depuis la fenetre, d'ou l'impression que le bouton ne fait rien.
-function setRegistMsg(msg, kind) {
+// The register flow used to report everything through log(), which the modal hides.
+// Mirror it into #reg-error so the failure is visible where the user is looking.
+function setRegError(msg, pending) {
 	const el = $("reg-error");
 	if (!el) return;
 	el.textContent = msg || "";
+	el.classList.toggle("pending", !!pending);
 	el.classList.toggle("hidden", !msg);
-	el.classList.toggle("ok", kind === "ok");
 }
 
-let registBusyTimer = 0;
-
-function setRegistBusy(busy) {
-	const btn = $("reg-ok");
-	clearTimeout(registBusyTimer);
-	if (btn) {
-		btn.disabled = !!busy;
-		btn.textContent = t(busy ? "regist.running" : "regist.ok");
-	}
-	if (!busy) return;
-	registBusyTimer = setTimeout(() => {
-		setRegistBusy(false);
-		setRegistMsg(t("regist.errTimeout"));
-		log(t("regist.errTimeout"), 0);
-	}, 45000);
+function regFail(key, vars) {
+	const msg = vars ? t(key, vars) : t(key);
+	log(msg, 0);
+	setRegError(msg);
 }
 
 function openRegist(host) {
-	setRegistMsg("");
-	setRegistBusy(false);
+	setRegError("");
 	$("reg-host").value = host.addr || "";
 	$("reg-host").dataset.real = host.addr || "";
 	$("reg-pin").value = "";
@@ -5958,14 +5945,6 @@ async function testAddHostPorts() {
 		out.innerHTML = `<p class="portcheck-sum bad">${escapeHtml(t("add.portcheckBad"))}</p>`;
 		return;
 	}
-	// L'application Electron tourne sur le reseau local de la console : le test direct
-	// fonctionne, contrairement au service heberge qui ne voit pas les adresses privees.
-	if (isPrivateIpv4(host) && !cloud.homeProxy && !isElectronApp()) {
-		out.classList.remove("hidden");
-		const key = cloud.homeProxyPending ? "add.portcheckNeedApprove" : "add.portcheckNeedHome";
-		out.innerHTML = `<p class="portcheck-sum bad">${escapeHtml(t(key))}</p>`;
-		return;
-	}
 	btn.disabled = true;
 	const prev = btn.textContent;
 	btn.textContent = t("add.portcheckRun");
@@ -5989,11 +5968,10 @@ async function testAddHostPorts() {
 		const tcp = body.ports.find((p) => p.port === 9295 && p.proto === "tcp");
 		const tcpOk = !!(tcp && tcp.status === "open") || body.ok === true;
 		const viaHome = body.via === "home" || cloud.homeProxy;
-		const viaLocal = body.via === "local";
 		const sumClass = tcpOk ? "ok" : "bad";
 		const sum = tcpOk
-			? t(viaHome ? "add.portcheckOkHome" : (viaLocal ? "add.portcheckOkLocal" : "add.portcheckOk"))
-			: t(viaHome ? "add.portcheckWarnHome" : (viaLocal ? "add.portcheckWarnLocal" : "add.portcheckWarn"));
+			? t(viaHome ? "add.portcheckOkHome" : "add.portcheckOk")
+			: t(viaHome ? "add.portcheckWarnHome" : "add.portcheckWarn");
 		out.innerHTML = `<p class="portcheck-sum ${sumClass}">${escapeHtml(sum)}</p>`;
 		if (tcpOk) {
 			addPortcheckOk = true;
@@ -6332,49 +6310,39 @@ function bindUi() {
 		$("add-modal").classList.add("hidden");
 	};
 
-	$("reg-cancel").onclick = () => {
-		setRegistBusy(false);
-		setRegistMsg("");
-		$("regist-modal").classList.add("hidden");
-	};
+	$("reg-cancel").onclick = () => { setRegError(""); $("regist-modal").classList.add("hidden"); };
 	$("reg-lookup").onclick = () => lookupPsnUsername($("reg-psn-user").value);
 	$("btn-psn-lookup").onclick = () => lookupPsnUsername($("s-psn-user").value);
 	$("reg-ok").onclick = async () => {
-		const fail = (key) => {
-			const msg = t(key);
-			setRegistMsg(msg);
-			log(msg, 0);
-		};
-		setRegistMsg("");
 		const pin = Number($("reg-pin").value);
-		if (!pin) return fail("log.pinRequired");
+		if (!pin) return regFail("log.pinRequired");
 		const ps5 = Number($("regist-modal").dataset.ps5);
 		const host = ($("reg-host").dataset.real || $("reg-host").value).trim();
 		const psnId = normalizePsnAccountId($("reg-psn").value || psnIdForHost({ addr: host }));
 		if (ps5 && !psnIdLooksValid(psnId)) {
-			fail("log.psnHint");
+			regFail("log.psnHint");
 			$("psn-regist-fields").classList.remove("hidden");
 			$("reg-psn").focus();
 			return;
 		}
-		if (looksLikeIpv6(host)) return fail("log.registIpv6");
+		if (looksLikeIpv6(host)) {
+			regFail("log.registIpv6");
+			return;
+		}
 		if (psnId) upsertHostPsn(host, psnId, { name: $("regist-modal").dataset.name, ps5 });
 		if (host && !isPrivateIpv4(host)) log(t("log.registLanHint"), 0);
-		setRegistBusy(true);
-		let ready = false;
-		try { ready = await ensureWasmRuntime(); }
-		catch { ready = false; }
-		if (!ready || typeof api.regist !== "function") {
-			setRegistBusy(false);
-			return fail("regist.errRuntime");
+		setRegError(t("log.wasmLoading"), true);
+		const wasmOk = await ensureWasmRuntime();
+		if (!wasmOk || typeof api.regist !== "function") {
+			regFail("log.wasmFailed");
+			return;
 		}
-		const rc = api.regist(host, pin, psnId, ps5, 0);
-		if (rc !== 0) {
-			setRegistBusy(false);
-			const msg = t("log.registFailed", { error: "code " + rc });
-			setRegistMsg(msg);
-			log(msg, 0);
+		registSearchFailed = false;
+		if (api.regist(host, pin, psnId, ps5, 0) !== 0) {
+			regFail("log.registFailed", { error: "start" });
+			return;
 		}
+		setRegError(t("log.registRunning"), true);
 	};
 
 	$("home-proxy-approve")?.addEventListener("click", () => approveHomeProxy());
@@ -6601,6 +6569,8 @@ function bindModule() {
 	};
 	Module.onLog = (level, msg) => {
 		if (shouldSuppressConnectLog(msg)) return;
+		if (/Regist (search failed|timed out waiting for search response)/i.test(String(msg || "")))
+			registSearchFailed = true;
 		log(msg, level);
 	};
 	Module.onHost = addDiscovered;
@@ -6657,11 +6627,15 @@ function bindModule() {
 		}
 	};
 	Module.onRegist = (info) => {
-		setRegistBusy(false);
 		if (!info.ok) {
-			const msg = t("log.registFailed", { error: info.error || "" });
-			setRegistMsg(msg);
-			return log(msg, 0);
+			log(t("log.registFailed", { error: info.error || "" }), 0);
+			if (registSearchFailed) {
+				log(t("log.registSearchFail"), 0);
+				setRegError(t("log.registSearchFail"));
+			} else {
+				setRegError(t("log.registFailed", { error: info.error || "" }));
+			}
+			return;
 		}
 		const host = ($("reg-host").dataset.real || $("reg-host").value).trim();
 		rememberHost({
@@ -6672,7 +6646,7 @@ function bindModule() {
 			morning: info.morning,
 			psnId: normalizePsnAccountId($("reg-psn")?.value || "")
 		});
-		setRegistMsg("");
+		setRegError("");
 		$("regist-modal").classList.add("hidden");
 		log(t("log.registered", { name: info.nickname }));
 	};
@@ -6749,27 +6723,23 @@ async function startWasmRuntime() {
 	proxyState = "";
 	refreshProxyStatus();
 	log("Init Chiaki WASM → " + proxyUrl);
-	let initRc;
+	let initRc = -1;
 	try {
 		initRc = api.init(proxyUrl);
 	} catch (e) {
-		const abort = window.__chiakiWasmAbort ? " / " + String(window.__chiakiWasmAbort) : "";
-		log(t("log.wasmInitCrash", { error: (e && e.message) ? e.message : String(e) }) + abort, 0);
-		proxyState = "failed";
-		refreshProxyStatus();
-		return false;
+		log("WASM init: " + (e && e.message ? e.message : e), 0);
 	}
 	if (initRc !== 0) {
-		log(t("log.wasmInitFailed", { code: initRc }), 0);
 		proxyState = "failed";
 		refreshProxyStatus();
+		log(t("log.wasmFailed"), 0);
 		return false;
 	}
 	try {
 		await waitFor(() => api.netReady() === 1, 8000);
 		proxyState = "connected";
 		refreshProxyStatus();
-		if (cloud.homeProxy) startDiscovery();
+		if (cloud.homeProxy || isElectronApp()) startDiscovery();
 	} catch {
 		proxyState = "offline";
 		refreshProxyStatus();
@@ -6783,11 +6753,9 @@ function ensureWasmRuntime() {
 		wasmReadyP = startWasmRuntime().then((ok) => {
 			if (!ok) wasmReadyP = null;
 			return ok;
-		}).catch((e) => {
-			// Une trappe dans le module WASM rejette la promesse. Sans remise a zero,
-			// elle reste memorisee et toutes les tentatives suivantes echouent dessus.
+		}, (err) => {
 			wasmReadyP = null;
-			log("WASM: " + (e && e.message ? e.message : String(e)), 0);
+			log("WASM: " + (err && err.message ? err.message : err), 0);
 			return false;
 		});
 	}
@@ -6796,7 +6764,7 @@ function ensureWasmRuntime() {
 
 function scheduleWasmWarmup() {
 	const kick = () => {
-		if (cloud.homeProxyPending) return;
+		if (cloud.homeProxyPending && !isElectronApp()) return;
 		ensureWasmRuntime().catch(() => {});
 	};
 	const onFirstInput = () => {
