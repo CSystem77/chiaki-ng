@@ -51,5 +51,6 @@ wasm/electron/.stage
 wasm/build/
 /tools/protoc
 /tools/wasm-python
+/tools/llvm-mingw
 wasm/proxy/certs/*.pem
 wasm/proxy/certs/*.key
